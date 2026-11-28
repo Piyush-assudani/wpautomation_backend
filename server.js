@@ -71,6 +71,7 @@ const contactListsRoutes = require("./routes/contact_lists");
 const templateRoutes = require("./routes/templates");
 const mediaRoutes = require("./routes/media");
 const dashboardRoutes = require("./routes/dashboard");
+const managementRoutes = require("./routes/management");
 
 app.use("/api", apiRoutes);
 app.use("/api/auth", authRoutes);
@@ -81,6 +82,7 @@ app.use("/api/campaigns", campaignRoutes);
 app.use("/api/templates", templateRoutes);
 app.use("/api/media", mediaRoutes);
 app.use("/api/dashboard", dashboardRoutes);
+app.use("/api/management", managementRoutes);
 app.use("/webhook", webhookRoutes);
 
 

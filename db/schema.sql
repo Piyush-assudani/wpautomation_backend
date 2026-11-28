@@ -125,3 +125,32 @@ CREATE TABLE IF NOT EXISTS media_assets (
   resource_type VARCHAR(50) DEFAULT 'image',
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
+
+
+-- ============================================
+-- Gaushala Management Tables
+-- ============================================
+
+CREATE TABLE IF NOT EXISTS gaushala_state (
+  id VARCHAR(64) PRIMARY KEY DEFAULT 'default',
+  data JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS gaushala_audit_logs (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  user_name VARCHAR(255) NOT NULL,
+  user_role VARCHAR(64) NOT NULL,
+  module VARCHAR(128) NOT NULL,
+  action VARCHAR(255) NOT NULL,
+  details TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS gaushala_backups (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  backup_type VARCHAR(64) DEFAULT 'manual',
+  snapshot JSONB NOT NULL,
+  created_by VARCHAR(255),
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
