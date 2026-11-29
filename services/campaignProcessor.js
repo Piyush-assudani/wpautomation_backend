@@ -71,14 +71,15 @@ const initBullMQ = (io) => {
 
         
         await db.query(
-          `INSERT INTO messages (campaign_id, contact_id, direction, message_body, meta_message_id, status, timestamp)
-           VALUES ($1, $2, 'outbound', $3, $4, $5, NOW())`,
+          `INSERT INTO messages (campaign_id, contact_id, direction, message_body, meta_message_id, status, error_message, timestamp)
+           VALUES ($1, $2, 'outbound', $3, $4, $5, $6, NOW())`,
           [
             campaignId,
             contactId,
             `[Template: ${templateName}]`,
             result.messageId || null,
             result.success ? "sent" : "failed",
+            result.success ? null : result.error || null,
           ]
         );
 
@@ -159,14 +160,15 @@ const processInMemory = async (messages, campaignId, templateName, languageCode,
       const result = await sendTemplateMessage(to, templateName, languageCode, messageComponents);
 
       await db.query(
-        `INSERT INTO messages (campaign_id, contact_id, direction, message_body, meta_message_id, status, timestamp)
-         VALUES ($1, $2, 'outbound', $3, $4, $5, NOW())`,
+        `INSERT INTO messages (campaign_id, contact_id, direction, message_body, meta_message_id, status, error_message, timestamp)
+         VALUES ($1, $2, 'outbound', $3, $4, $5, $6, NOW())`,
         [
           campaignId,
           contactId,
           `[Template: ${templateName}]`,
           result.messageId || null,
           result.success ? "sent" : "failed",
+          result.success ? null : result.error || null,
         ]
       );
 

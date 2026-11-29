@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const db = require("../db");
+const { normalizePhone } = require("../utils/phone");
 
 
 
@@ -17,7 +18,7 @@ router.get("/", async (req, res) => {
         m.direction as last_message_direction,
         m.timestamp as last_message_time,
         (
-          SELECT COUNT(*)
+          SELECT COUNT(*)::int
           FROM messages m2
           WHERE m2.contact_id = c.id
             AND m2.direction = 'inbound'
@@ -89,7 +90,7 @@ router.post("/", async (req, res) => {
     if (!phone_number) {
       return res.status(400).json({ error: "Phone number is required" });
     }
-    const cleanedPhone = phone_number.replace(/\D/g, "");
+    const cleanedPhone = normalizePhone(phone_number);
     
     const checkResult = await db.query("SELECT id FROM contacts WHERE phone_number = $1", [cleanedPhone]);
     if (checkResult.rows.length > 0) {
@@ -116,7 +117,7 @@ router.put("/:id", async (req, res) => {
     if (!phone_number) {
       return res.status(400).json({ error: "Phone number is required" });
     }
-    const cleanedPhone = phone_number.replace(/\D/g, "");
+    const cleanedPhone = normalizePhone(phone_number);
     
     // Check if another contact has this phone number
     const checkResult = await db.query("SELECT id FROM contacts WHERE phone_number = $1 AND id != $2", [cleanedPhone, id]);

@@ -1,6 +1,9 @@
 const express = require("express");
 const router = express.Router();
+const bcrypt = require("bcryptjs");
 const db = require("../db");
+
+const BCRYPT_REGEX = /^\$2[aby]\$\d{2}\$/;
 
 // Ensure management tables exist even if migrate.js wasn't re-run
 async function ensureTables() {
@@ -9,6 +12,12 @@ async function ensureTables() {
       id VARCHAR(64) PRIMARY KEY DEFAULT 'default',
       data JSONB NOT NULL DEFAULT '{}'::jsonb,
       updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS gaushala_photos (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      data TEXT NOT NULL,
+      mime_type VARCHAR(100) DEFAULT 'image/jpeg',
+      created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS gaushala_audit_logs (
       id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -29,8 +38,139 @@ async function ensureTables() {
   `);
 }
 
+function sanitizeStateForClient(data) {
+  if (!data || typeof data !== "object") return data;
+  const employees = Array.isArray(data.employeeAccounts)
+    ? data.employeeAccounts.map((emp) => ({
+        id: emp.id,
+        name: emp.name,
+        username: emp.username,
+        role: emp.role,
+        active: emp.active,
+        createdAt: emp.createdAt,
+        hasPassword: Boolean(emp.passwordHash || emp.password),
+      }))
+    : [];
+  return { ...data, employeeAccounts: employees };
+}
+
+async function extractAndStoreInlinePhotos(node) {
+  let changed = false;
+
+  async function walk(value) {
+    if (typeof value === "string" && value.startsWith("data:image/") && value.length > 200) {
+      const mimeMatch = value.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+      const mimeType = mimeMatch ? mimeMatch[1] : "image/jpeg";
+      const inserted = await db.query(
+        "INSERT INTO gaushala_photos (data, mime_type) VALUES ($1, $2) RETURNING id",
+        [value, mimeType]
+      );
+      changed = true;
+      return `/api/management/photos/${inserted.rows[0].id}`;
+    }
+    if (Array.isArray(value)) {
+      const out = [];
+      for (const item of value) {
+        out.push(await walk(item));
+      }
+      return out;
+    }
+    if (value && typeof value === "object") {
+      const out = {};
+      for (const [k, v] of Object.entries(value)) {
+        out[k] = await walk(v);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  const transformed = await walk(node);
+  return { data: transformed, changed };
+}
+
+async function mergeEmployeePasswords(incomingEmployees, existingEmployees, requesterRole) {
+  const existingList = Array.isArray(existingEmployees) ? existingEmployees : [];
+  if (requesterRole !== "ADMIN") {
+    return existingList;
+  }
+  const incomingList = Array.isArray(incomingEmployees) ? incomingEmployees : [];
+  const existingById = new Map(existingList.map((e) => [e.id, e]));
+  const result = [];
+
+  for (const emp of incomingList) {
+    const prev = existingById.get(emp.id);
+    const cleaned = { ...emp };
+    delete cleaned.hasPassword;
+
+    if (typeof emp.password === "string" && emp.password.length > 0) {
+      cleaned.passwordHash = BCRYPT_REGEX.test(emp.password)
+        ? emp.password
+        : await bcrypt.hash(emp.password, 10);
+      delete cleaned.password;
+    } else if (prev?.passwordHash) {
+      cleaned.passwordHash = prev.passwordHash;
+      delete cleaned.password;
+    } else if (prev?.password) {
+      cleaned.passwordHash = BCRYPT_REGEX.test(prev.password)
+        ? prev.password
+        : await bcrypt.hash(prev.password, 10);
+      delete cleaned.password;
+    }
+    result.push(cleaned);
+  }
+  return result;
+}
+
 router.get("/health", (req, res) => {
   res.json({ status: "ok", module: "gaushala-management", timestamp: new Date().toISOString() });
+});
+
+// Upload a single management photo separately so gaushala_state stays small
+router.post("/photos", async (req, res) => {
+  try {
+    await ensureTables();
+    const { dataUrl } = req.body || {};
+    if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/")) {
+      return res.status(400).json({ error: "Invalid image data" });
+    }
+    const mimeMatch = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+    const mimeType = mimeMatch ? mimeMatch[1] : "image/jpeg";
+
+    const inserted = await db.query(
+      "INSERT INTO gaushala_photos (data, mime_type) VALUES ($1, $2) RETURNING id",
+      [dataUrl, mimeType]
+    );
+    const id = inserted.rows[0].id;
+    res.status(201).json({ id, url: `/api/management/photos/${id}` });
+  } catch (err) {
+    console.error("Error uploading management photo:", err.message);
+    res.status(500).json({ error: "Failed to upload photo" });
+  }
+});
+
+// Serve a stored management photo
+router.get("/photos/:id", async (req, res) => {
+  try {
+    await ensureTables();
+    const { id } = req.params;
+    const result = await db.query(
+      "SELECT data, mime_type FROM gaushala_photos WHERE id = $1 LIMIT 1",
+      [id]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: "Photo not found" });
+    }
+    const { data, mime_type } = result.rows[0];
+    const base64Part = data.includes(",") ? data.split(",")[1] : data;
+    const buffer = Buffer.from(base64Part, "base64");
+    res.setHeader("Content-Type", mime_type || "image/jpeg");
+    res.setHeader("Cache-Control", "private, max-age=31536000");
+    res.send(buffer);
+  } catch (err) {
+    console.error("Error serving management photo:", err.message);
+    res.status(500).json({ error: "Failed to load photo" });
+  }
 });
 
 // Get full Gaushala management state
@@ -41,7 +181,19 @@ router.get("/state", async (req, res) => {
     if (result.rows.length === 0) {
       return res.json({ data: null, updated_at: null });
     }
-    res.json({ data: result.rows[0].data, updated_at: result.rows[0].updated_at });
+
+    let stateData = result.rows[0].data;
+    // Automatically migrate any legacy inline base64 photos out of gaushala_state
+    const extracted = await extractAndStoreInlinePhotos(stateData);
+    if (extracted.changed) {
+      stateData = extracted.data;
+      await db.query(
+        "UPDATE gaushala_state SET data = $1::jsonb, updated_at = NOW() WHERE id = 'default'",
+        [JSON.stringify(stateData)]
+      );
+    }
+
+    res.json({ data: sanitizeStateForClient(stateData), updated_at: result.rows[0].updated_at });
   } catch (err) {
     console.error("Error fetching management state:", err.message);
     res.status(500).json({ error: "Failed to fetch management state" });
@@ -57,11 +209,27 @@ router.put("/state", async (req, res) => {
       return res.status(400).json({ error: "Invalid state payload" });
     }
 
+    const existingRes = await db.query("SELECT data FROM gaushala_state WHERE id = 'default'");
+    const existingData = existingRes.rows[0]?.data || {};
+
+    const requesterRole = (req.user?.role || "ADMIN").toUpperCase();
+    const mergedEmployees = await mergeEmployeePasswords(
+      data.employeeAccounts,
+      existingData.employeeAccounts,
+      requesterRole
+    );
+
+    const extracted = await extractAndStoreInlinePhotos({
+      ...data,
+      employeeAccounts: mergedEmployees,
+    });
+    const cleanData = extracted.data;
+
     await db.query(
       `INSERT INTO gaushala_state (id, data, updated_at)
        VALUES ('default', $1::jsonb, NOW())
        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-      [JSON.stringify(data)]
+      [JSON.stringify(cleanData)]
     );
 
     if (auditEntry) {
@@ -69,8 +237,8 @@ router.put("/state", async (req, res) => {
         `INSERT INTO gaushala_audit_logs (user_name, user_role, module, action, details)
          VALUES ($1, $2, $3, $4, $5)`,
         [
-          auditEntry.user || data.currentUser?.name || "Admin",
-          auditEntry.role || data.currentUser?.role || "ADMIN",
+          auditEntry.user || req.user?.name || data.currentUser?.name || "Admin",
+          auditEntry.role || req.user?.role || data.currentUser?.role || "ADMIN",
           auditEntry.module || "Management",
           auditEntry.action || "Updated",
           auditEntry.details || "",
@@ -78,7 +246,11 @@ router.put("/state", async (req, res) => {
       );
     }
 
-    res.json({ success: true, updated_at: new Date().toISOString() });
+    res.json({
+      success: true,
+      updated_at: new Date().toISOString(),
+      data: sanitizeStateForClient(cleanData),
+    });
   } catch (err) {
     console.error("Error saving management state:", err.message);
     res.status(500).json({ error: "Failed to save management state" });

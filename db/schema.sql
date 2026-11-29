@@ -147,6 +147,13 @@ CREATE TABLE IF NOT EXISTS gaushala_audit_logs (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS gaushala_photos (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  data TEXT NOT NULL,
+  mime_type VARCHAR(100) DEFAULT 'image/jpeg',
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS gaushala_backups (
   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   backup_type VARCHAR(64) DEFAULT 'manual',
@@ -154,3 +161,19 @@ CREATE TABLE IF NOT EXISTS gaushala_backups (
   created_by VARCHAR(255),
   created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
+
+-- ============================================
+-- Columns / tables used by the backend (safe to re-run)
+-- ============================================
+
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS city VARCHAR(255);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS error_message TEXT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMP WITH TIME ZONE;
+
+CREATE TABLE IF NOT EXISTS webhook_logs (
+  id SERIAL PRIMARY KEY,
+  payload JSONB,
+  timestamp TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_meta_id ON messages(meta_message_id);

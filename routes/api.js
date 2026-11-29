@@ -1,7 +1,6 @@
 const express = require("express");
 const router = express.Router();
-
-
+const authenticate = require("../middleware/authMiddleware");
 const { getAccountHealth } = require("../services/metaApi");
 
 router.get("/health", (req, res) => {
@@ -12,7 +11,7 @@ router.get("/health", (req, res) => {
   });
 });
 
-router.get("/account-health", async (req, res) => {
+router.get("/account-health", authenticate, async (req, res) => {
   try {
     const result = await getAccountHealth();
     if (result.success) {

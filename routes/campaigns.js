@@ -126,7 +126,7 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
         const bodyComponent = tpl.components.find(c => c.type === 'BODY');
         if (bodyComponent && bodyComponent.text) {
           const matches = bodyComponent.text.match(/\{\{\d+\}\}/g);
-          if (matches) paramCount = matches.length;
+          if (matches) paramCount = new Set(matches).size;
         }
       }
     } catch (err) {
@@ -194,6 +194,8 @@ router.post("/", uploadMedia.single("mediaFile"), async (req, res) => {
   } catch (err) {
     console.error("❌ Campaign creation error:", err);
     res.status(500).json({ error: err.message });
+  } finally {
+    if (req.file) require("fs").unlink(req.file.path, () => {});
   }
 });
 
@@ -206,7 +208,7 @@ router.get("/", async (req, res) => {
       `SELECT
         c.*,
         COUNT(m.id) as total_messages,
-        COUNT(CASE WHEN m.status = 'delivered' THEN 1 END) as total_delivered,
+        COUNT(CASE WHEN m.status IN ('delivered', 'read') THEN 1 END) as total_delivered,
         COUNT(CASE WHEN m.status = 'read' THEN 1 END) as total_read,
         COUNT(CASE WHEN m.status = 'failed' THEN 1 END) as total_failed
       FROM campaigns c
@@ -259,8 +261,9 @@ router.get("/:id", async (req, res) => {
 router.get("/:id/recipients", async (req, res) => {
   try {
     const { id } = req.params;
+    await db.query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMP WITH TIME ZONE").catch(() => {});
     const result = await db.query(
-      `SELECT m.id, c.phone_number, c.name, m.status, m.timestamp, m.error_message
+      `SELECT m.id, c.phone_number, c.name, m.status, m.timestamp, m.read_at, m.error_message
        FROM messages m
        JOIN contacts c ON m.contact_id = c.id
        WHERE m.campaign_id = $1
@@ -277,9 +280,7 @@ router.get("/:id/recipients", async (req, res) => {
 router.delete("/:id", async (req, res) => {
   try {
     const { id } = req.params;
-    // Safely delete related messages first to avoid foreign key constraints
-    await db.query("DELETE FROM messages WHERE campaign_id = $1", [id]);
-    
+    // Messages stay in chat history: the foreign key sets campaign_id to NULL
     const result = await db.query("DELETE FROM campaigns WHERE id = $1 RETURNING *", [id]);
     
     if (result.rows.length === 0) {

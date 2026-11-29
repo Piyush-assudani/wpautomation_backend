@@ -89,7 +89,7 @@ const sendTextMessage = async (to, text) => {
   }
 };
 
-const sendMediaMessage = async (to, mediaUrl, type = "image") => {
+const sendMediaMessage = async (to, mediaUrl, type = "image", filename = null) => {
   try {
     const sanitizedTo = to ? to.replace(/\D/g, '') : "";
     const payload = {
@@ -98,6 +98,8 @@ const sendMediaMessage = async (to, mediaUrl, type = "image") => {
       type,
       [type]: { link: mediaUrl },
     };
+    // Without a filename WhatsApp shows documents as "Untitled"
+    if (type === "document" && filename) payload.document.filename = filename;
 
     const response = await axios.post(
       `${META_API_BASE}/${PHONE_NUMBER_ID}/messages`,
@@ -213,7 +215,82 @@ const getTemplates = async () => {
     throw new Error(err.response?.data?.error?.message || err.message);
   }
 };
-const createTemplate = async (name, language, category, text, headerType = "NONE", headerText = "", footerText = "", buttons = []) => {
+const getMetaAppId = async () => {
+  if (process.env.META_APP_ID) return process.env.META_APP_ID;
+  try {
+    const debugRes = await axios.get(`${META_API_BASE}/debug_token`, {
+      params: { input_token: ACCESS_TOKEN, access_token: ACCESS_TOKEN },
+    });
+    if (debugRes.data?.data?.app_id) return debugRes.data.data.app_id;
+  } catch {}
+  try {
+    const appRes = await axios.get(`${META_API_BASE}/app`, {
+      params: { access_token: ACCESS_TOKEN },
+    });
+    if (appRes.data?.id) return appRes.data.id;
+  } catch {}
+  throw new Error("META_APP_ID is not configured and could not be auto-detected from META_ACCESS_TOKEN.");
+};
+
+const uploadTemplateSampleMedia = async (buffer, fileName, mimeType, fileLength) => {
+  try {
+    const appId = await getMetaAppId();
+    const sessionRes = await axios.post(
+      `${META_API_BASE}/${appId}/uploads`,
+      null,
+      {
+        params: {
+          file_name: fileName || "sample_media",
+          file_length: fileLength || buffer.length,
+          file_type: mimeType,
+        },
+        headers: {
+          Authorization: `Bearer ${ACCESS_TOKEN}`,
+        },
+      }
+    );
+
+    const uploadSessionId = sessionRes.data?.id;
+    if (!uploadSessionId) {
+      throw new Error("Meta Resumable Upload did not return an upload session ID.");
+    }
+
+    const uploadRes = await axios.post(
+      `${META_API_BASE}/${uploadSessionId}`,
+      buffer,
+      {
+        headers: {
+          Authorization: `OAuth ${ACCESS_TOKEN}`,
+          file_offset: 0,
+          "Content-Type": mimeType || "application/octet-stream",
+        },
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+      }
+    );
+
+    const handle = uploadRes.data?.h;
+    if (!handle) {
+      throw new Error("Meta Resumable Upload did not return a header handle.");
+    }
+    return handle;
+  } catch (err) {
+    console.error("❌ Meta Resumable Upload error:", err.response?.data || err.message);
+    throw new Error(err.response?.data?.error?.message || err.message);
+  }
+};
+
+const createTemplate = async (
+  name,
+  language,
+  category,
+  text,
+  headerType = "NONE",
+  headerText = "",
+  footerText = "",
+  buttons = [],
+  headerHandle = null
+) => {
   try {
     const components = [
       {
@@ -233,9 +310,11 @@ const createTemplate = async (name, language, category, text, headerType = "NONE
         if (headerType === "TEXT") {
           headerComp.text = headerText;
         } else if (headerType === "IMAGE" || headerType === "VIDEO" || headerType === "DOCUMENT") {
-          // Meta requires an example object for media headers
+          if (!headerHandle) {
+            throw new Error(`Sample ${headerType.toLowerCase()} file upload is required to create a ${headerType} header template.`);
+          }
           headerComp.example = {
-            header_handle: ["4:YXNpY..."] // Dummy handle, Meta sometimes accepts dummy for creation
+            header_handle: [headerHandle]
           };
         }
         components.unshift(headerComp);
@@ -314,6 +393,7 @@ module.exports = {
   downloadMediaFromMeta, 
   getTemplates, 
   createTemplate,
+  uploadTemplateSampleMedia,
   sendMediaMessage,
   getAccountHealth,
 };

@@ -12,8 +12,8 @@ router.get("/", async (req, res) => {
     const params = [];
     
     if (startDate && endDate) {
-      campaignWhere = "WHERE DATE(created_at) >= $1 AND DATE(created_at) <= $2";
-      messageWhere = "WHERE DATE(timestamp) >= $1 AND DATE(timestamp) <= $2";
+      campaignWhere = "WHERE DATE(created_at AT TIME ZONE 'Asia/Kolkata') BETWEEN $1 AND $2";
+      messageWhere = "WHERE DATE(timestamp AT TIME ZONE 'Asia/Kolkata') BETWEEN $1 AND $2";
       params.push(startDate, endDate);
     }
 

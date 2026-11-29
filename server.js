@@ -4,16 +4,14 @@ const http = require("http");
 const dotenv = require("dotenv");
 const { Server } = require("socket.io");
 const cors = require("cors");
-
+const jwt = require("jsonwebtoken");
+const { authenticate, JWT_SECRET } = require("./middleware/authMiddleware");
 
 dotenv.config();
 
 const app = express();
 const server = http.createServer(app);
 const PORT = process.env.PORT || 5000;
-
-
-
 
 const io = new Server(server, {
   cors: {
@@ -23,6 +21,18 @@ const io = new Server(server, {
   }
 });
 
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  if (!token) {
+    return next(new Error("Unauthorized: Token missing"));
+  }
+  try {
+    socket.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch (err) {
+    next(new Error("Unauthorized: Invalid token"));
+  }
+});
 
 app.set("io", io);
 
@@ -33,8 +43,6 @@ io.on("connection", (socket) => {
     console.log(`🔌 Client disconnected: ${socket.id}`);
   });
 });
-
-
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
@@ -53,13 +61,13 @@ app.use((req, res, next) => {
 });
 
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json({ limit: "15mb" }));
-app.use(express.urlencoded({ extended: true, limit: "15mb" }));
-
-
-
-
-
+app.use(express.json({
+  limit: "50mb",
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
+  }
+}));
+app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
 const apiRoutes = require("./routes/api");
 const contactRoutes = require("./routes/contacts");
@@ -75,14 +83,14 @@ const managementRoutes = require("./routes/management");
 
 app.use("/api", apiRoutes);
 app.use("/api/auth", authRoutes);
-app.use("/api/contact_lists", contactListsRoutes);
-app.use("/api/contacts", contactRoutes);
-app.use("/api/messages", messageRoutes);
-app.use("/api/campaigns", campaignRoutes);
-app.use("/api/templates", templateRoutes);
-app.use("/api/media", mediaRoutes);
-app.use("/api/dashboard", dashboardRoutes);
-app.use("/api/management", managementRoutes);
+app.use("/api/contact_lists", authenticate, contactListsRoutes);
+app.use("/api/contacts", authenticate, contactRoutes);
+app.use("/api/messages", authenticate, messageRoutes);
+app.use("/api/campaigns", authenticate, campaignRoutes);
+app.use("/api/templates", authenticate, templateRoutes);
+app.use("/api/media", authenticate, mediaRoutes);
+app.use("/api/dashboard", authenticate, dashboardRoutes);
+app.use("/api/management", authenticate, managementRoutes);
 app.use("/webhook", webhookRoutes);
 
 

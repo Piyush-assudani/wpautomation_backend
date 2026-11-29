@@ -5,6 +5,7 @@ const { sendTextMessage, sendTemplateMessage, sendMediaMessage } = require("../s
 const { uploadFileToCloudinary } = require("../services/cloudinaryService");
 const multer = require("multer");
 const os = require("os");
+const fs = require("fs");
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -52,10 +53,14 @@ router.get("/:contactId", async (req, res) => {
 
     
     const messagesResult = await db.query(
-      `SELECT * FROM messages
-       WHERE contact_id = $1
-       ORDER BY timestamp ASC NULLS FIRST, id ASC
-       LIMIT $2 OFFSET $3`,
+      // Take the newest page, then show it oldest-first
+      `SELECT * FROM (
+         SELECT * FROM messages
+         WHERE contact_id = $1
+         ORDER BY timestamp DESC NULLS LAST, id DESC
+         LIMIT $2 OFFSET $3
+       ) latest
+       ORDER BY timestamp ASC NULLS FIRST, id ASC`,
       [contactId, parseInt(limit), parseInt(offset)]
     );
 
@@ -352,7 +357,7 @@ router.post("/:contactId/media", upload.single("file"), async (req, res) => {
     const mediaUrl = await uploadFileToCloudinary(req.file.path, "wp_automation/direct", resourceType);
 
     // Send via Meta API using the URL
-    const result = await sendMediaMessage(contact.phone_number, mediaUrl, metaType);
+    const result = await sendMediaMessage(contact.phone_number, mediaUrl, metaType, req.file.originalname);
 
     if (!result.success) {
       return res.status(502).json({ error: "Failed to send media via Meta API", details: result.error });
@@ -372,7 +377,7 @@ router.post("/:contactId/media", upload.single("file"), async (req, res) => {
     if (io) {
       io.emit("new_message", {
         id: savedMessage.id,
-        contact_id: parseInt(contactId),
+        contact_id: contactId, // UUID, must not be parsed as a number
         contact_phone: contact.phone_number,
         contact_name: contact.name,
         direction: "outbound",
@@ -388,5 +393,7 @@ router.post("/:contactId/media", upload.single("file"), async (req, res) => {
   } catch (err) {
     console.error("❌ Send media error:", err);
     res.status(500).json({ error: err.message });
+  } finally {
+    if (req.file) fs.unlink(req.file.path, () => {});
   }
 });

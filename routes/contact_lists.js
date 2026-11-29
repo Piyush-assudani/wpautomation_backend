@@ -3,6 +3,7 @@ const router = express.Router();
 const multer = require("multer");
 const XLSX = require("xlsx");
 const db = require("../db");
+const { normalizePhone } = require("../utils/phone");
 const { uploadExcelToSupabase } = require("../services/supabaseService");
 
 const upload = multer({
@@ -61,14 +62,9 @@ router.post("/", upload.single("file"), async (req, res) => {
       const row = rows[i];
       if (row && row.length >= 3) {
         let name = String(row[1] || "").trim(); // Column B: Name
-        let phone = String(row[2] || "").trim().replace(/[^0-9]/g, ""); // Column C: Mobile
+        const phone = normalizePhone(row[2]); // Column C: Mobile
         let city = String(row[3] || "").trim(); // Column D: City
         
-        // Prepend 91 to 10 digit Indian numbers
-        if (phone.length === 10) {
-          phone = "91" + phone;
-        }
-
         if (phone.length >= 10) {
           contactsToSave.push({ name, phone, city });
         }
@@ -196,10 +192,7 @@ router.post("/:id/contacts", async (req, res) => {
     if (!phone_number) {
       return res.status(400).json({ error: "Phone number is required" });
     }
-    let cleanedPhone = phone_number.replace(/\D/g, "");
-    if (cleanedPhone.length === 10) {
-      cleanedPhone = "91" + cleanedPhone;
-    }
+    const cleanedPhone = normalizePhone(phone_number);
     
     const contactResult = await db.query(
       `INSERT INTO contacts (phone_number, name, city)
@@ -208,7 +201,7 @@ router.post("/:id/contacts", async (req, res) => {
          name = COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name),
          city = COALESCE(NULLIF(EXCLUDED.city, ''), contacts.city)
        RETURNING id`,
-      [cleanedPhone, name || "Unknown", city || ""]
+      [cleanedPhone, name || "", city || ""]
     );
     const contactId = contactResult.rows[0].id;
     

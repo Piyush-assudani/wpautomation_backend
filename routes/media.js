@@ -5,6 +5,7 @@ const db = require("../db");
 const { uploadFileToCloudinary } = require("../services/cloudinaryService");
 const { uploadMediaToMeta } = require("../services/metaApi");
 const os = require("os");
+const fs = require("fs");
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -62,6 +63,8 @@ router.post("/", upload.single("file"), async (req, res) => {
   } catch (err) {
     console.error("❌ Media upload error:", err);
     res.status(500).json({ error: err.message });
+  } finally {
+    if (req.file) fs.unlink(req.file.path, () => {});
   }
 });
 
