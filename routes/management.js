@@ -45,6 +45,8 @@ function sanitizeStateForClient(data) {
         id: emp.id,
         name: emp.name,
         username: emp.username,
+        email: emp.email || "",
+        mobile: emp.mobile || "",
         role: emp.role,
         active: emp.active,
         createdAt: emp.createdAt,
