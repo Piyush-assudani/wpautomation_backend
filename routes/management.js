@@ -2,6 +2,8 @@ const express = require("express");
 const router = express.Router();
 const bcrypt = require("bcryptjs");
 const db = require("../db");
+const { mergeManagementState } = require("../services/stateMerge");
+const { clearAuthCaches, ensureSessionsTable } = require("../middleware/authMiddleware");
 
 const BCRYPT_REGEX = /^\$2[aby]\$\d{2}\$/;
 
@@ -41,17 +43,16 @@ async function ensureTables() {
 function sanitizeStateForClient(data) {
   if (!data || typeof data !== "object") return data;
   const employees = Array.isArray(data.employeeAccounts)
-    ? data.employeeAccounts.map((emp) => ({
-        id: emp.id,
-        name: emp.name,
-        username: emp.username,
-        email: emp.email || "",
-        mobile: emp.mobile || "",
-        role: emp.role,
-        active: emp.active,
-        createdAt: emp.createdAt,
-        hasPassword: Boolean(emp.passwordHash || emp.password),
-      }))
+    ? data.employeeAccounts.map((emp) => {
+        // Pass every field through (modules, staffId, tokenVersion, _ts ...) except secrets
+        const { password, passwordHash, ...rest } = emp || {};
+        return {
+          ...rest,
+          email: emp.email || "",
+          mobile: emp.mobile || "",
+          hasPassword: Boolean(passwordHash || password),
+        };
+      })
     : [];
   return { ...data, employeeAccounts: employees };
 }
@@ -105,11 +106,26 @@ async function mergeEmployeePasswords(incomingEmployees, existingEmployees, requ
     const cleaned = { ...emp };
     delete cleaned.hasPassword;
 
+    // Token version is server-owned: the client copy never changes it
+    cleaned.tokenVersion = Number(prev?.tokenVersion) || 0;
     if (typeof emp.password === "string" && emp.password.length > 0) {
       cleaned.passwordHash = BCRYPT_REGEX.test(emp.password)
         ? emp.password
         : await bcrypt.hash(emp.password, 10);
       delete cleaned.password;
+      // New password → every old login of this employee stops working
+      if (prev) {
+        cleaned.tokenVersion = (Number(prev.tokenVersion) || 0) + 1;
+        try {
+          await ensureSessionsTable();
+          await db.query(
+            "UPDATE gaushala_sessions SET revoked_at = NOW() WHERE user_id = $1 AND is_employee = TRUE AND revoked_at IS NULL",
+            [String(emp.id)]
+          );
+        } catch (e) {
+          console.error("Could not revoke employee sessions:", e.message);
+        }
+      }
     } else if (prev?.passwordHash) {
       cleaned.passwordHash = prev.passwordHash;
       delete cleaned.password;
@@ -122,6 +138,38 @@ async function mergeEmployeePasswords(incomingEmployees, existingEmployees, requ
     result.push(cleaned);
   }
   return result;
+}
+
+// Keep a rolling automatic snapshot of the state before it is overwritten, so any
+// mistake can always be rolled back (at most one auto snapshot every 3 hours).
+async function autoBackupIfDue(existingData, createdBy) {
+  try {
+    if (!existingData || typeof existingData !== "object" || Object.keys(existingData).length === 0) return;
+    const last = await db.query(
+      "SELECT created_at FROM gaushala_backups WHERE backup_type = 'auto' ORDER BY created_at DESC LIMIT 1"
+    );
+    const lastAt = last.rows[0]?.created_at ? new Date(last.rows[0].created_at).getTime() : 0;
+    if (Date.now() - lastAt < 3 * 60 * 60 * 1000) return;
+    await db.query(
+      "INSERT INTO gaushala_backups (backup_type, snapshot, created_by) VALUES ('auto', $1::jsonb, $2)",
+      [JSON.stringify(existingData), createdBy || "system"]
+    );
+    // Auto snapshots older than 60 days are pruned (manual backups are never pruned)
+    await db.query(
+      "DELETE FROM gaushala_backups WHERE backup_type = 'auto' AND created_at < NOW() - INTERVAL '60 days'"
+    );
+  } catch (err) {
+    console.error("Auto backup failed:", err.message);
+  }
+}
+
+function countRecords(data) {
+  const out = {};
+  if (!data || typeof data !== "object") return out;
+  for (const [k, v] of Object.entries(data)) {
+    if (Array.isArray(v) && k !== "auditLogs" && k !== "deletedRecords") out[k] = v.length;
+  }
+  return out;
 }
 
 router.get("/health", (req, res) => {
@@ -206,7 +254,7 @@ router.get("/state", async (req, res) => {
 router.put("/state", async (req, res) => {
   try {
     await ensureTables();
-    const { data, auditEntry } = req.body;
+    const { data, auditEntry, reset } = req.body;
     if (!data || typeof data !== "object") {
       return res.status(400).json({ error: "Invalid state payload" });
     }
@@ -215,14 +263,40 @@ router.put("/state", async (req, res) => {
     const existingData = existingRes.rows[0]?.data || {};
 
     const requesterRole = (req.user?.role || "ADMIN").toUpperCase();
+    const requesterName = req.user?.name || req.user?.username || "unknown";
+
+    await autoBackupIfDue(existingData, requesterName);
+
+    // A full reset is only honoured for the admin, and a snapshot is always taken first
+    const isReset = reset === true && requesterRole === "ADMIN";
+    let incoming = data;
+    if (isReset) {
+      if (Object.keys(existingData).length > 0) {
+        await db.query(
+          "INSERT INTO gaushala_backups (backup_type, snapshot, created_by) VALUES ('before-reset', $1::jsonb, $2)",
+          [JSON.stringify(existingData), requesterName]
+        );
+      }
+    } else {
+      // Never let a stale copy drop records: merge record-by-record with the server copy
+      const { data: merged, stats } = mergeManagementState(existingData, data);
+      incoming = merged;
+      if (stats.restored > 0) {
+        console.warn(
+          `[management] kept ${stats.restored} record(s) missing from ${requesterName}'s save:`,
+          JSON.stringify(stats.restoredBy)
+        );
+      }
+    }
+
     const mergedEmployees = await mergeEmployeePasswords(
-      data.employeeAccounts,
+      incoming.employeeAccounts,
       existingData.employeeAccounts,
       requesterRole
     );
 
     const extracted = await extractAndStoreInlinePhotos({
-      ...data,
+      ...incoming,
       employeeAccounts: mergedEmployees,
     });
     const cleanData = extracted.data;
@@ -248,6 +322,9 @@ router.put("/state", async (req, res) => {
       );
     }
 
+    // Blocking / module ticks / password changes take effect immediately
+    clearAuthCaches();
+
     res.json({
       success: true,
       updated_at: new Date().toISOString(),
@@ -256,6 +333,99 @@ router.put("/state", async (req, res) => {
   } catch (err) {
     console.error("Error saving management state:", err.message);
     res.status(500).json({ error: "Failed to save management state" });
+  }
+});
+
+// List stored backups (admin only)
+router.get("/backups", async (req, res) => {
+  try {
+    if ((req.user?.role || "").toUpperCase() !== "ADMIN") {
+      return res.status(403).json({ error: "Only admin can view backups" });
+    }
+    await ensureTables();
+    const result = await db.query(
+      "SELECT id, backup_type, created_by, created_at, snapshot FROM gaushala_backups ORDER BY created_at DESC LIMIT 60"
+    );
+    res.json(
+      result.rows.map((r) => ({
+        id: r.id,
+        backup_type: r.backup_type,
+        created_by: r.created_by,
+        created_at: r.created_at,
+        counts: countRecords(r.snapshot),
+      }))
+    );
+  } catch (err) {
+    console.error("Error listing backups:", err.message);
+    res.status(500).json({ error: "Failed to list backups" });
+  }
+});
+
+// Download one backup as JSON (admin only)
+router.get("/backups/:id", async (req, res) => {
+  try {
+    if ((req.user?.role || "").toUpperCase() !== "ADMIN") {
+      return res.status(403).json({ error: "Only admin can download backups" });
+    }
+    await ensureTables();
+    const result = await db.query("SELECT snapshot, created_at FROM gaushala_backups WHERE id = $1", [req.params.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: "Backup not found" });
+    res.setHeader("Content-Disposition", `attachment; filename="gaushala-backup-${req.params.id}.json"`);
+    res.json(sanitizeStateForClient(result.rows[0].snapshot));
+  } catch (err) {
+    console.error("Error downloading backup:", err.message);
+    res.status(500).json({ error: "Failed to download backup" });
+  }
+});
+
+// Restore a backup (admin only). The current state is snapshotted first, and records
+// added after the backup are kept (merge), so a restore can never lose newer data.
+router.post("/backups/:id/restore", async (req, res) => {
+  try {
+    if ((req.user?.role || "").toUpperCase() !== "ADMIN") {
+      return res.status(403).json({ error: "Only admin can restore backups" });
+    }
+    await ensureTables();
+    const result = await db.query("SELECT snapshot FROM gaushala_backups WHERE id = $1", [req.params.id]);
+    if (result.rows.length === 0) return res.status(404).json({ error: "Backup not found" });
+    const snapshot = result.rows[0].snapshot || {};
+    const currentRes = await db.query("SELECT data FROM gaushala_state WHERE id = 'default'");
+    const current = currentRes.rows[0]?.data || {};
+    const who = req.user?.name || req.user?.username || "Admin";
+    await db.query(
+      "INSERT INTO gaushala_backups (backup_type, snapshot, created_by) VALUES ('before-restore', $1::jsonb, $2)",
+      [JSON.stringify(current), who]
+    );
+    // Restore = bring back every record from the backup that is missing now (with a
+    // fresh _ts so older deletions don't remove it again); keep everything that exists now.
+    const now = Date.now();
+    const stamped = {};
+    for (const [k, v] of Object.entries(snapshot)) {
+      stamped[k] = Array.isArray(v) && k !== "auditLogs" && k !== "deletedRecords"
+        ? v.map((r) => (r && typeof r === "object" && r.id !== undefined ? { ...r, _ts: Math.max(Number(r._ts) || 0, 1) } : r))
+        : v;
+    }
+    const { data: merged } = mergeManagementState({ ...stamped, deletedRecords: [] }, { ...current, deletedRecords: [] });
+    // Records that came back only from the backup get a fresh stamp
+    for (const [k, v] of Object.entries(merged)) {
+      if (!Array.isArray(v) || k === "auditLogs" || k === "deletedRecords") continue;
+      const nowIds = new Set((Array.isArray(current[k]) ? current[k] : []).filter((r) => r && r.id !== undefined).map((r) => String(r.id)));
+      merged[k] = v.map((r) => (r && typeof r === "object" && r.id !== undefined && !nowIds.has(String(r.id)) ? { ...r, _ts: now } : r));
+    }
+    merged.deletedRecords = Array.isArray(current.deletedRecords) ? current.deletedRecords : [];
+    merged.employeeAccounts = Array.isArray(current.employeeAccounts) ? current.employeeAccounts : merged.employeeAccounts;
+    await db.query(
+      "UPDATE gaushala_state SET data = $1::jsonb, updated_at = NOW() WHERE id = 'default'",
+      [JSON.stringify(merged)]
+    );
+    await db.query(
+      `INSERT INTO gaushala_audit_logs (user_name, user_role, module, action, details) VALUES ($1, 'ADMIN', 'Security & Backup', 'Backup Restored', $2)`,
+      [who, `Backup ${req.params.id} से रिकॉर्ड वापस लाए गए`]
+    );
+    res.json({ success: true, data: sanitizeStateForClient(merged) });
+  } catch (err) {
+    console.error("Error restoring backup:", err.message);
+    res.status(500).json({ error: "Failed to restore backup" });
   }
 });
 

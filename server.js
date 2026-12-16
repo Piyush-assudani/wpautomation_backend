@@ -5,7 +5,7 @@ const dotenv = require("dotenv");
 const { Server } = require("socket.io");
 const cors = require("cors");
 const jwt = require("jsonwebtoken");
-const { authenticate, JWT_SECRET } = require("./middleware/authMiddleware");
+const { authenticate, JWT_SECRET, requireModule } = require("./middleware/authMiddleware");
 
 dotenv.config();
 
@@ -83,13 +83,18 @@ const managementRoutes = require("./routes/management");
 
 app.use("/api", apiRoutes);
 app.use("/api/auth", authRoutes);
-app.use("/api/contact_lists", authenticate, contactListsRoutes);
-app.use("/api/contacts", authenticate, contactRoutes);
-app.use("/api/messages", authenticate, messageRoutes);
-app.use("/api/campaigns", authenticate, campaignRoutes);
-app.use("/api/templates", authenticate, templateRoutes);
-app.use("/api/media", authenticate, mediaRoutes);
-app.use("/api/dashboard", authenticate, dashboardRoutes);
+// WA Manager is only for the admin and employees the admin has ticked "WA Manager" for.
+// Management pages may still send a single, already-edited message to a phone number.
+const waAccess = requireModule("wa");
+const waAccessExceptDirectSend = (req, res, next) =>
+  req.method === "POST" && req.path === "/send-to-phone" ? next() : waAccess(req, res, next);
+app.use("/api/contact_lists", authenticate, waAccess, contactListsRoutes);
+app.use("/api/contacts", authenticate, waAccess, contactRoutes);
+app.use("/api/messages", authenticate, waAccessExceptDirectSend, messageRoutes);
+app.use("/api/campaigns", authenticate, waAccess, campaignRoutes);
+app.use("/api/templates", authenticate, waAccess, templateRoutes);
+app.use("/api/media", authenticate, waAccess, mediaRoutes);
+app.use("/api/dashboard", authenticate, waAccess, dashboardRoutes);
 app.use("/api/management", authenticate, managementRoutes);
 app.use("/webhook", webhookRoutes);
 

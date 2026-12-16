@@ -4,8 +4,15 @@ const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const nodemailer = require("nodemailer");
-const { authenticate, JWT_SECRET } = require("../middleware/authMiddleware");
-const { sendTextMessage } = require("../services/metaApi");
+const {
+  authenticate,
+  JWT_SECRET,
+  ensureSessionsTable,
+  clearAuthCaches,
+  deviceFromUA,
+  clientIp,
+} = require("../middleware/authMiddleware");
+const { sendTextMessage, sendTemplateMessage } = require("../services/metaApi");
 const db = require("../db");
 
 const BCRYPT_REGEX = /^\$2[aby]\$\d{2}\$/;
@@ -38,6 +45,53 @@ async function verifyPassword(plain, stored) {
     return bcrypt.compare(plain, stored);
   }
   return plain === stored;
+}
+
+// Every login gets its own session row (device, IP, last seen) and the token carries
+// the session id + the account's token version, so the admin can log devices out and a
+// password change logs out every old login.
+async function issueToken(req, account) {
+  await ensureSessionsTable();
+  const sid = crypto.randomUUID();
+  const ua = String(req.headers["user-agent"] || "").slice(0, 500);
+  const deviceName = String(req.body?.deviceName || "").trim().slice(0, 120);
+  await db.query(
+    `INSERT INTO gaushala_sessions (id, user_id, username, name, role, is_employee, device, user_agent, ip)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      sid,
+      String(account.id),
+      account.username || "",
+      account.name || account.username || "",
+      account.role || "",
+      Boolean(account.isEmployee),
+      deviceName || deviceFromUA(ua),
+      ua,
+      clientIp(req),
+    ]
+  );
+  const payload = {
+    id: account.id,
+    username: account.username,
+    name: account.name || account.username,
+    role: account.role,
+    sid,
+    tv: Number(account.tokenVersion) || 0,
+  };
+  if (account.isEmployee) payload.isEmployee = true;
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: "10y" });
+}
+
+async function getUserTokenVersion(userId) {
+  await ensureSessionsTable();
+  const r = await db.query("SELECT token_version FROM users WHERE id::text = $1::text", [String(userId)]);
+  return Number(r.rows[0]?.token_version) || 0;
+}
+
+async function getEmployeeRecord(empId) {
+  const r = await db.query("SELECT data->'employeeAccounts' AS e FROM gaushala_state WHERE id = 'default'");
+  const list = Array.isArray(r.rows[0]?.e) ? r.rows[0].e : [];
+  return list.find((x) => String(x.id) === String(empId)) || null;
 }
 
 router.post("/login", async (req, res) => {
@@ -73,11 +127,13 @@ router.post("/login", async (req, res) => {
         }
 
         const role = (user.role || "ADMIN").toUpperCase();
-        const token = jwt.sign(
-          { id: user.id, username: user.username, name: user.username, role },
-          JWT_SECRET,
-          { expiresIn: "10y" }
-        );
+        const token = await issueToken(req, {
+          id: user.id,
+          username: user.username,
+          name: user.username,
+          role,
+          tokenVersion: await getUserTokenVersion(user.id),
+        });
 
         return res.json({
           message: "Login successful",
@@ -127,17 +183,14 @@ router.post("/login", async (req, res) => {
           }
 
           const empRole = (emp.role || "STAFF").toUpperCase();
-          const token = jwt.sign(
-            {
-              id: emp.id,
-              username: emp.username,
-              name: emp.name || emp.username,
-              role: empRole,
-              isEmployee: true,
-            },
-            JWT_SECRET,
-            { expiresIn: "10y" }
-          );
+          const token = await issueToken(req, {
+            id: emp.id,
+            username: emp.username,
+            name: emp.name || emp.username,
+            role: empRole,
+            isEmployee: true,
+            tokenVersion: Number(emp.tokenVersion) || 0,
+          });
 
           return res.json({
             message: "Login successful",
@@ -147,6 +200,7 @@ router.post("/login", async (req, res) => {
               username: emp.username,
               name: emp.name || emp.username,
               role: empRole,
+              modules: Array.isArray(emp.modules) ? emp.modules : null,
             },
           });
         }
@@ -186,26 +240,61 @@ router.put("/profile", authenticate, async (req, res) => {
     }
 
     const newHashedPassword = await bcrypt.hash(newPassword, 10);
+    await ensureSessionsTable();
 
     if (user.password !== undefined) {
       await db.query(
-        "UPDATE users SET username = $1, password = $2 WHERE id = $3",
+        "UPDATE users SET username = $1, password = $2, token_version = COALESCE(token_version, 0) + 1 WHERE id = $3",
         [String(newUsername).trim(), newHashedPassword, user.id]
       );
     } else {
       await db.query(
-        "UPDATE users SET username = $1, password_hash = $2 WHERE id = $3",
+        "UPDATE users SET username = $1, password_hash = $2, token_version = COALESCE(token_version, 0) + 1 WHERE id = $3",
         [String(newUsername).trim(), newHashedPassword, user.id]
       );
     }
 
-    res.json({ message: "Profile updated successfully." });
+    // Password changed: every old login (all devices) is logged out; this device gets a new token
+    await db.query(
+      "UPDATE gaushala_sessions SET revoked_at = NOW() WHERE user_id = $1 AND is_employee = FALSE AND revoked_at IS NULL",
+      [String(user.id)]
+    );
+    clearAuthCaches();
+    const role = (user.role || "ADMIN").toUpperCase();
+    const token = await issueToken(req, {
+      id: user.id,
+      username: String(newUsername).trim(),
+      name: String(newUsername).trim(),
+      role,
+      tokenVersion: await getUserTokenVersion(user.id),
+    });
+    return res.json({
+      message: "Profile updated successfully. सभी पुराने डिवाइस से लॉगआउट कर दिया गया है।",
+      token,
+      user: { id: user.id, username: String(newUsername).trim(), name: String(newUsername).trim(), role },
+    });
   } catch (error) {
     console.error("Profile update error:", error);
     if (error.code === "23505") {
       return res.status(400).json({ error: "Username already exists." });
     }
     res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Current user's saved email / phone (shown in Settings so it is clear what to enter at login)
+router.get("/contact-info", authenticate, async (req, res) => {
+  try {
+    await ensureUserContactColumns();
+    if (req.user?.isEmployee) {
+      const emp = await getEmployeeRecord(req.user.id);
+      return res.json({ email: emp?.email || "", phone: emp?.mobile || "", isEmployee: true });
+    }
+    const r = await db.query("SELECT email, phone FROM users WHERE id::text = $1::text", [String(req.user.id)]);
+    res.json({ email: r.rows[0]?.email || "", phone: r.rows[0]?.phone || "", isEmployee: false });
+  } catch (err) {
+    console.error("Contact info read error:", err);
+    res.status(500).json({ error: "Failed to read contact info" });
   }
 });
 
@@ -366,13 +455,33 @@ router.post("/send-otp", async (req, res) => {
     // WhatsApp channel
     const digits = String(target).replace(/\D/g, "");
     const waPhone = digits.length === 10 ? `91${digits}` : digits;
-    const waRes = await sendTextMessage(
-      waPhone,
-      `🙏 जय गौ माता\nमाँ आईनाथ गौ सेवा समिति, बालोतरा\n\nआपका डैशबोर्ड लॉगिन OTP है: *${otp}*\nयह OTP 10 मिनट के लिए मान्य है।`
-    );
+    // A free-form text only reaches numbers that messaged us in the last 24 hours, so an
+    // approved "authentication" template (WA_OTP_TEMPLATE) is used when configured.
+    let waRes;
+    if (process.env.WA_OTP_TEMPLATE) {
+      waRes = await sendTemplateMessage(waPhone, process.env.WA_OTP_TEMPLATE, process.env.WA_OTP_TEMPLATE_LANG || "en", [
+        { type: "body", parameters: [{ type: "text", text: otp }] },
+        { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: otp }] },
+      ]);
+      if (!waRes.success) {
+        // Some authentication templates have no copy-code button
+        waRes = await sendTemplateMessage(waPhone, process.env.WA_OTP_TEMPLATE, process.env.WA_OTP_TEMPLATE_LANG || "en", [
+          { type: "body", parameters: [{ type: "text", text: otp }] },
+        ]);
+      }
+    }
+    if (!waRes || !waRes.success) {
+      waRes = await sendTextMessage(
+        waPhone,
+        `🙏 जय गौ माता\nमाँ आईनाथ गौ सेवा समिति, बालोतरा\n\nआपका डैशबोर्ड लॉगिन OTP है: *${otp}*\nयह OTP 10 मिनट के लिए मान्य है।`
+      );
+    }
     if (!waRes.success) {
       otpStore.delete(key);
-      return res.status(502).json({ error: waRes.error || "WhatsApp पर OTP भेजने में त्रुटि।" });
+      return res.status(502).json({
+        error:
+          "WhatsApp पर OTP नहीं जा सका। (WhatsApp नियम: बिना Approved OTP Template के मैसेज केवल उन्हीं नंबरों पर जाता है जिन्होंने पिछले 24 घंटे में गौशाला के नंबर पर मैसेज किया हो — पहले गौशाला के WhatsApp नंबर पर 'Hi' भेजकर फिर OTP मांगें, या Email / पासवर्ड से लॉगिन करें।)",
+      });
     }
     return res.json({ message: "OTP आपके WhatsApp नम्बर पर भेज दिया गया है।" });
   } catch (err) {
@@ -410,17 +519,18 @@ router.post("/verify-otp", async (req, res) => {
 
   otpStore.delete(key);
   const acc = record.account;
-  const token = jwt.sign(
-    {
-      id: acc.id,
-      username: acc.username,
-      name: acc.name,
-      role: acc.role,
-      isEmployee: acc.isEmployee,
-    },
-    JWT_SECRET,
-    { expiresIn: "10y" }
-  );
+  let tokenVersion = 0;
+  if (acc.isEmployee) {
+    const emp = await getEmployeeRecord(acc.id);
+    if (!emp || emp.active === false) {
+      return res.status(403).json({ error: "यह कर्मचारी लॉगिन ID Admin द्वारा ब्लॉक की गई है।" });
+    }
+    tokenVersion = Number(emp.tokenVersion) || 0;
+    acc.modules = Array.isArray(emp.modules) ? emp.modules : null;
+  } else {
+    tokenVersion = await getUserTokenVersion(acc.id);
+  }
+  const token = await issueToken(req, { ...acc, tokenVersion });
 
   return res.json({
     message: "Login successful",
@@ -430,8 +540,79 @@ router.post("/verify-otp", async (req, res) => {
       username: acc.username,
       name: acc.name,
       role: acc.role,
+      modules: acc.modules || null,
     },
   });
+});
+
+// ── Login sessions (devices) ──
+router.get("/sessions", authenticate, async (req, res) => {
+  try {
+    await ensureSessionsTable();
+    const isAdmin = (req.user?.role || "").toUpperCase() === "ADMIN";
+    const params = [];
+    let where = "revoked_at IS NULL AND last_seen > NOW() - INTERVAL '120 days'";
+    if (!isAdmin) {
+      params.push(String(req.user.id));
+      where += ` AND user_id = $${params.length}`;
+    }
+    const r = await db.query(
+      `SELECT id, user_id, username, name, role, is_employee, device, ip, created_at, last_seen
+       FROM gaushala_sessions WHERE ${where} ORDER BY last_seen DESC LIMIT 300`,
+      params
+    );
+    res.json(r.rows.map((row) => ({ ...row, current: row.id === req.user.sid })));
+  } catch (err) {
+    console.error("Sessions list error:", err);
+    res.status(500).json({ error: "Failed to list sessions" });
+  }
+});
+
+router.post("/sessions/:id/revoke", authenticate, async (req, res) => {
+  try {
+    await ensureSessionsTable();
+    const isAdmin = (req.user?.role || "").toUpperCase() === "ADMIN";
+    const r = await db.query("SELECT user_id FROM gaushala_sessions WHERE id = $1", [req.params.id]);
+    if (r.rows.length === 0) return res.status(404).json({ error: "Session not found" });
+    if (!isAdmin && String(r.rows[0].user_id) !== String(req.user.id)) {
+      return res.status(403).json({ error: "Not allowed" });
+    }
+    await db.query("UPDATE gaushala_sessions SET revoked_at = NOW() WHERE id = $1", [req.params.id]);
+    clearAuthCaches();
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Session revoke error:", err);
+    res.status(500).json({ error: "Failed to revoke session" });
+  }
+});
+
+// Log out every device of one account (admin), e.g. after blocking or a password reset
+router.post("/sessions/revoke-user", authenticate, async (req, res) => {
+  try {
+    if ((req.user?.role || "").toUpperCase() !== "ADMIN") return res.status(403).json({ error: "Only admin" });
+    await ensureSessionsTable();
+    const { userId } = req.body || {};
+    if (!userId) return res.status(400).json({ error: "userId required" });
+    await db.query("UPDATE gaushala_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL", [String(userId)]);
+    clearAuthCaches();
+    res.json({ success: true });
+  } catch (err) {
+    console.error("Revoke user sessions error:", err);
+    res.status(500).json({ error: "Failed to revoke sessions" });
+  }
+});
+
+router.post("/logout", authenticate, async (req, res) => {
+  try {
+    if (req.user?.sid) {
+      await ensureSessionsTable();
+      await db.query("UPDATE gaushala_sessions SET revoked_at = NOW() WHERE id = $1", [req.user.sid]);
+      clearAuthCaches();
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.json({ success: true });
+  }
 });
 
 module.exports = router;

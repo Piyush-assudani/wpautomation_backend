@@ -3,6 +3,7 @@ const router = express.Router();
 const db = require("../db");
 const { sendTextMessage, sendTemplateMessage, sendMediaMessage } = require("../services/metaApi");
 const { uploadFileToCloudinary } = require("../services/cloudinaryService");
+const { normalizePhone } = require("../utils/phone");
 const multer = require("multer");
 const os = require("os");
 const fs = require("fs");
@@ -39,6 +40,65 @@ router.get("/inbound", async (req, res) => {
 
 
 
+
+// Send an (already edited) text to any phone number from the management modules.
+// Free text only reaches the person inside WhatsApp's 24-hour window; outside it the
+// app tells the user so, and the page offers to open WhatsApp with the same text.
+router.post("/send-to-phone", async (req, res) => {
+  try {
+    const { phone, name, message } = req.body || {};
+    const cleanedPhone = normalizePhone(phone);
+    if (!cleanedPhone || cleanedPhone.length < 10) {
+      return res.status(400).json({ error: "सही मोबाइल नंबर दर्ज करें।" });
+    }
+    if (!message || !String(message).trim()) {
+      return res.status(400).json({ error: "मैसेज खाली है।" });
+    }
+    let contactRes = await db.query("SELECT * FROM contacts WHERE phone_number = $1 LIMIT 1", [cleanedPhone]);
+    if (contactRes.rows.length === 0) {
+      contactRes = await db.query(
+        "INSERT INTO contacts (name, phone_number) VALUES ($1, $2) RETURNING *",
+        [String(name || "").trim() || "Unknown", cleanedPhone]
+      );
+    }
+    const contact = contactRes.rows[0];
+    const lastInbound = await db.query(
+      `SELECT timestamp FROM messages WHERE contact_id = $1 AND direction = 'inbound' AND timestamp IS NOT NULL
+       ORDER BY timestamp DESC NULLS LAST LIMIT 1`,
+      [contact.id]
+    );
+    const lastAt = lastInbound.rows[0]?.timestamp;
+    if (!lastAt || Date.now() - new Date(lastAt).getTime() >= 24 * 60 * 60 * 1000) {
+      return res.status(403).json({
+        error: "इस नंबर से पिछले 24 घंटे में कोई मैसेज नहीं आया, इसलिए WhatsApp API से सीधा मैसेज नहीं जा सकता। 'WhatsApp खोलें' से भेजें।",
+        window_closed: true,
+      });
+    }
+    const text = String(message).trim();
+    const result = await sendTextMessage(contact.phone_number, text);
+    if (!result.success) {
+      return res.status(502).json({ error: "WhatsApp API से मैसेज नहीं गया", details: result.error });
+    }
+    const msgResult = await db.query(
+      `INSERT INTO messages (contact_id, direction, message_body, meta_message_id, status, timestamp)
+       VALUES ($1, 'outbound', $2, $3, 'sent', NOW()) RETURNING *`,
+      [contact.id, text, result.messageId]
+    );
+    const io = req.app.get("io");
+    if (io) {
+      io.emit("new_message", {
+        ...msgResult.rows[0],
+        contact_id: contact.id,
+        contact_phone: contact.phone_number,
+        contact_name: contact.name,
+      });
+    }
+    res.status(201).json({ success: true, message: msgResult.rows[0] });
+  } catch (err) {
+    console.error("❌ send-to-phone error:", err);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 router.get("/:contactId", async (req, res) => {
   try {
